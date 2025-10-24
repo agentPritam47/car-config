@@ -1,10 +1,11 @@
-import * as THREE from "three";
+import * as THREE from "three/webgpu";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls";
 import { RGBELoader } from "three/examples/jsm/loaders/RGBELoader";
-import { EffectComposer, EffectPass, RenderPass, BloomEffect, LUT3DEffect, ToneMappingEffect, ToneMappingMode, BrightnessContrastEffect, SSAOEffect, NormalPass } from "postprocessing";
-import { LUTCubeLoader } from "postprocessing";
+import { uniform, positionWorld, mix, smoothstep, vec3, floor, fract, sin, dot, mul, sub, add, pass } from "three/tsl";
+import { MeshStandardNodeMaterial } from "three/webgpu";
+import { dotScreen } from "three/addons/tsl/display/DotScreenNode.js";
 
 // Scene setup
 const scene = new THREE.Scene();
@@ -23,7 +24,7 @@ const camera = new THREE.PerspectiveCamera(
 camera.position.set(0, 2.5, 4);
 
 // Renderer setup
-const renderer = new THREE.WebGLRenderer({
+const renderer = new THREE.WebGPURenderer({
   antialias: true,
   powerPreference: "high-performance",
 });
@@ -31,70 +32,19 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.setPixelRatio(window.devicePixelRatio);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-renderer.toneMapping = THREE.NoToneMapping; // Use postprocessing tone mapping instead
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1;
 document.body.appendChild(renderer.domElement);
 
-// Post-processing setup
-const composer = new EffectComposer(renderer);
-composer.addPass(new RenderPass(scene, camera));
+// Initialize renderer
+async function initRenderer() {
+  // Wait for WebGPU renderer to initialize
+  await renderer.init();
+  console.log("Renderer initialized!");
+}
 
-// Add normal pass for SSAO
-const normalPass = new NormalPass(scene, camera);
-composer.addPass(normalPass);
-
-// Load LUT texture
-const lutLoader = new LUTCubeLoader();
-let lutTexture = null;
-
-// Create SSAO effect for ambient occlusion
-const ssaoEffect = new SSAOEffect(camera, normalPass.texture, {
-  blendFunction: 13, // MULTIPLY blend mode
-  samples: 16,
-  rings: 40,
-  distanceThreshold: 0.6,
-  distanceFalloff: 0.1,
-  rangeThreshold: 0.0005,
-  rangeFalloff: 0.001,
-  luminanceInfluence: 0.7,
-  radius: 0.15,
-  scale: 1,
-  bias: 0.025,
-  intensity: 1.2,
-  color: null,
-  resolutionScale: 1
-});
-
-// Create tone mapping effect
-const toneMappingEffect = new ToneMappingEffect({
-  mode: ToneMappingMode.ACES_FILMIC,
-  resolution: 256,
-  whitePoint: 3.0,
-  middleGrey: 0.4,
-  minLuminance: 0.01,
-  averageLuminance: 0.8,
-  adaptationRate: 1.0
-});
-
-// Create bloom effect with proper settings
-const bloomEffect = new BloomEffect({
-  intensity: 1.3,
-  luminanceThreshold: 0.2,
-  luminanceSmoothing: 0,
-  mipmapBlur: true,
-});
-
-// Add effects to composer (SSAO + tone mapping + bloom)
-composer.addPass(new EffectPass(camera, toneMappingEffect, bloomEffect));
-
-// Load LUT and add LUT effect when ready
-lutLoader.load('/F-6800-STD.cube', (texture) => {
-  const lutEffect = new LUT3DEffect(texture);
-  composer.addPass(new EffectPass(camera, lutEffect));
-  console.log("LUT loaded successfully!");
-}, undefined, (error) => {
-  console.warn("Could not load LUT file:", error);
-});
+// Initialize the renderer
+initRenderer();
 
 // Function to update loading progress
 function updateLoadingProgress() {
@@ -329,6 +279,14 @@ let bgTransition = {
   progress: 1.0
 };
 
+
+const postProcessing = new THREE.PostProcessing(renderer);
+const scenePass = pass(scene, camera);
+const scenePassColor = scenePass.getTextureNode();
+
+const dotScreenPass = dotScreen(scenePassColor);
+dotScreenPass.scale.value = 0.5;
+
 // Function to animate color transition
 function animateColorTransition() {
   let hasActiveTransitions = false;
@@ -343,12 +301,17 @@ function animateColorTransition() {
         transition.material.userData.currentColor.copy(
           transition.material.userData.targetColor
         );
+        // IMPORTANT: Update the TSL uniform node with the new current color
+        if (transition.material.userData.currentColorUniform) {
+          transition.material.userData.currentColorUniform.value.copy(
+            transition.material.userData.targetColor
+          );
+        }
       }
 
-      // Update shader uniforms if shader is compiled
-      if (transition.material.userData.shader) {
-        transition.material.userData.shader.uniforms.transitionProgress.value =
-          transition.progress;
+      // Update TSL uniform nodes
+      if (transition.material.userData.transitionProgressUniform) {
+        transition.material.userData.transitionProgressUniform.value = transition.progress;
       }
     }
   });
@@ -408,6 +371,11 @@ function changeCarColor(color) {
     carBodyParts.forEach((part) => {
       // Set the target color in userData
       part.material.userData.targetColor.copy(newColor);
+      
+      // Update TSL uniform node
+      if (part.material.userData.targetColorUniform) {
+        part.material.userData.targetColorUniform.value.copy(newColor);
+      }
 
       // Start transition animation
       colorTransitions.push({
@@ -462,21 +430,78 @@ loader.load(
           child.geometry.computeBoundingBox();
           const bbox = child.geometry.boundingBox;
 
-          // Use MeshStandardMaterial for proper PBR rendering
+          // Use MeshStandardNodeMaterial with TSL for WebGPU
           const initialColor = new THREE.Color(0x000000); // Black
 
-          const material = new THREE.MeshStandardMaterial({
-            color: initialColor,
+          // Create uniform nodes for TSL
+          const currentColorUniform = uniform(new THREE.Color(0x000000));
+          const targetColorUniform = uniform(new THREE.Color(0x000000));
+          const transitionProgressUniform = uniform(1.0);
+          const minZUniform = uniform(bbox.min.z);
+          const maxZUniform = uniform(bbox.max.z);
+          const timeUniform = uniform(0.0);
+
+          // Create noise function using TSL
+          const random = (st) => {
+            const dotResult = dot(st, vec3(12.9898, 78.233, 0));
+            return fract(mul(sin(dotResult), 43758.5453123));
+          };
+
+          const noise = (st) => {
+            const i = floor(st);
+            const f = fract(st);
+            
+            const a = random(i);
+            const b = random(add(i, vec3(1.0, 0.0, 0)));
+            const c = random(add(i, vec3(0.0, 1.0, 0)));
+            const d = random(add(i, vec3(1.0, 1.0, 0)));
+            
+            const u = mul(mul(f, f), sub(3.0, mul(2.0, f)));
+            
+            return add(
+              mix(a, b, u.x),
+              add(
+                mul(mul(sub(c, a), u.y), sub(1.0, u.x)),
+                mul(mul(sub(d, b), u.x), u.y)
+              )
+            );
+          };
+
+          // Create color sweep effect using TSL
+          const worldPos = positionWorld;
+          
+          // Calculate normalized Z position
+          const normalizedZ = sub(maxZUniform, worldPos.z).div(sub(maxZUniform, minZUniform));
+          
+          // Add noise to sweep line
+          const noiseInput = add(mul(worldPos.xz, 50.0), mul(timeUniform, 0.1));
+          const noiseValue = mul(noise(vec3(noiseInput.x, noiseInput.y, 0)), 1.0);
+          const noisyZ = add(normalizedZ, noiseValue);
+          
+          // Create sweep effect
+          const sweepPosition = sub(mul(transitionProgressUniform, 3.5), 0.5);
+          const sweepWidth = 0.3;
+          
+          // Calculate local progress with smoothstep
+          const localProgress = smoothstep(sub(sweepPosition, sweepWidth), sweepPosition, noisyZ);
+          
+          // Create stepped effect
+          const steps = 10.0;
+          const steppedProgress = floor(mul(localProgress, steps)).div(steps);
+         
+          // Mix colors based on progress
+          const sweepColor = mix(targetColorUniform, currentColorUniform, steppedProgress);
+          
+
+          // Create the material
+          const material = new MeshStandardNodeMaterial({
             metalness: 1,
             roughness: 0,
-            envMapIntensity: 1.5,
             side: THREE.DoubleSide,
           });
 
-          // Prevent shader from being cached/recompiled
-          material.customProgramCacheKey = () => {
-            return "carColorSweep";
-          };
+          // Override color with sweep effect
+          material.colorNode = sweepColor;
 
           // Store custom data for transitions
           material.userData = {
@@ -485,99 +510,13 @@ loader.load(
             transitionProgress: 1.0,
             minZ: bbox.min.z,
             maxZ: bbox.max.z,
-          };
-
-          // Inject custom shader code for sweep effect
-          material.onBeforeCompile = (shader) => {
-            // Add custom uniforms
-            shader.uniforms.currentColor = {
-              value: material.userData.currentColor,
-            };
-            shader.uniforms.targetColor = {
-              value: material.userData.targetColor,
-            };
-            shader.uniforms.transitionProgress = { value: 1.0 };
-            shader.uniforms.minZ = { value: material.userData.minZ };
-            shader.uniforms.maxZ = { value: material.userData.maxZ };
-            shader.uniforms.time = { value: 0.0 };
-
-            // Add varying for world position
-            shader.vertexShader = shader.vertexShader.replace(
-              "#include <common>",
-              `#include <common>
-              varying vec3 vWorldPosition;`
-            );
-
-            shader.vertexShader = shader.vertexShader.replace(
-              "#include <worldpos_vertex>",
-              `#include <worldpos_vertex>
-              vWorldPosition = worldPosition.xyz;`
-            );
-
-            // Modify fragment shader to apply sweep color effect
-            shader.fragmentShader = shader.fragmentShader.replace(
-              "#include <common>",
-              `#include <common>
-              varying vec3 vWorldPosition;
-              uniform vec3 currentColor;
-              uniform vec3 targetColor;
-              uniform float transitionProgress;
-              uniform float minZ;
-              uniform float maxZ;
-              uniform float time;
-              
-              // Simple noise function
-              float random(vec2 st) {
-                return fract(sin(dot(st.xy, vec2(12.9898, 78.233))) * 43758.5453123);
-              }
-              
-              float noise(vec2 st) {
-                vec2 i = floor(st);
-                vec2 f = fract(st);
-                
-                float a = random(i);
-                float b = random(i + vec2(1.0, 0.0));
-                float c = random(i + vec2(0.0, 1.0));
-                float d = random(i + vec2(1.0, 1.0));
-                
-                vec2 u = f * f * (3.0 - 2.0 * f);
-                
-                return mix(a, b, u.x) + (c - a) * u.y * (1.0 - u.x) + (d - b) * u.x * u.y;
-              }`
-            );
-
-            // Apply color sweep before final output
-            shader.fragmentShader = shader.fragmentShader.replace(
-              "#include <color_fragment>",
-              `#include <color_fragment>
-              
-              // Calculate normalized position along Z axis (front to back)
-              float normalizedZ = (maxZ - vWorldPosition.z) / (maxZ - minZ);
-              
-              // Add noise to the sweep line
-              float noiseValue = noise(vWorldPosition.xz * 50.0 + time * 0.1) * 1.0;
-              float noisyZ = normalizedZ + noiseValue;
-              
-              // Create sweep effect from front to back with steps
-              float sweepPosition = transitionProgress * 3.5 - 0.5;
-              float sweepWidth = 0.3;
-              
-              // Calculate how much this fragment should transition
-              float localProgress = smoothstep(sweepPosition - sweepWidth, sweepPosition, noisyZ);
-              
-              // Create stepped effect
-              float steps = 10.0;
-              localProgress = floor(localProgress * steps) / steps;
-              
-              // Interpolate between current and target color
-              vec3 sweepColor = mix(targetColor, currentColor, localProgress);
-              
-              // Apply to diffuse color
-              diffuseColor.rgb = sweepColor;`
-            );
-
-            // Store shader reference for updates
-            material.userData.shader = shader;
+            // Store uniform references for updating
+            currentColorUniform,
+            targetColorUniform,
+            transitionProgressUniform,
+            minZUniform,
+            maxZUniform,
+            timeUniform
           };
 
           child.material = material;
@@ -637,7 +576,6 @@ window.addEventListener("resize", () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
-  composer.setSize(window.innerWidth, window.innerHeight);
 });
 
 // Animation loop
@@ -653,8 +591,8 @@ function animate() {
   // Update time uniform for noise animation
   const time = performance.now() * 0.001;
   carBodyParts.forEach((part) => {
-    if (part.material.userData.shader) {
-      part.material.userData.shader.uniforms.time.value = time;
+    if (part.material.userData.timeUniform) {
+      part.material.userData.timeUniform.value = time;
     }
   });
 
@@ -668,7 +606,7 @@ function animate() {
     // model.rotation.y += 0.005;
   }
 
-  composer.render();
+  renderer.render(scene, camera);
 }
 
 animate();
